@@ -1,0 +1,8 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- an isometric cube: a room in 3D -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M54,30 L75,42 L54,54 L33,42 Z" />
+    <path android:fillColor="#CCFFFFFF" android:pathData="M33,42 L54,54 L54,78 L33,66 Z" />
+    <path android:fillColor="#99FFFFFF" android:pathData="M75,42 L54,54 L54,78 L75,66 Z" />
+</vector>
