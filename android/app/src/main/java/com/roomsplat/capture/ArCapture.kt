@@ -15,11 +15,13 @@ import com.google.ar.core.CameraConfig
 import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Config
 import com.google.ar.core.Frame
+import com.google.ar.core.ImageMetadata
 import com.google.ar.core.Pose
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingFailureReason
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.CameraNotAvailableException
+import com.google.ar.core.exceptions.MetadataNotFoundException
 import com.google.ar.core.exceptions.NotYetAvailableException
 import com.google.ar.core.exceptions.UnavailableApkTooOldException
 import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
@@ -29,64 +31,98 @@ import com.google.ar.core.exceptions.UnavailableSdkTooOldException
 import com.google.ar.core.exceptions.UnavailableUserDeclinedInstallationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.FloatBuffer
 import java.util.EnumSet
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.acos
-import kotlin.math.atan2
-import kotlin.math.min
+import kotlin.math.max
 import kotlin.math.sqrt
 
-const val SECTORS = 24                 // headings around the room, 15 degrees each
-private const val MIN_STEP_M = 0.10f   // a new photo after moving this far ...
-private const val MIN_TURN_DEG = 10f   // ... or turning this much
-private const val MAX_TURN_SPEED = 40f // degrees per second; faster than this smears the photo
-private const val MAX_MOVE_SPEED = 0.5f
-private const val MAX_FRAMES = 400
-const val MIN_FRAMES = 20              // the notebook needs at least this many
+private const val DEFAULT_EXPOSURE_S = 1f / 60
+private const val DEFAULT_SCENE_M = 2f
+private const val PROMPT_HOLD_NS = 500_000_000L
+
+/** A place a photo was taken from, for the map: round 1 or 2, or 0 if it did not count for either. */
+class Spot(val x: Float, val z: Float, val round: Int)
 
 data class CaptureUi(
     val running: Boolean = false,     // the camera is on
-    val tracking: Boolean = false,
     val error: String? = null,
+    val tracking: Boolean = false,
+    val bright: Boolean = true,
+    val sideways: Boolean = true,
     val recording: Boolean = false,
-    val frames: Int = 0,
     val seconds: Int = 0,
-    val pathMetres: Float = 0f,
-    val level: List<Boolean> = List(SECTORS) { false },
-    val low: List<Boolean> = List(SECTORS) { false },
-    val heading: Int = 0,             // sector the phone faces now
-    val hint: String = "Starting camera…",
-    val warn: Boolean = false,
-    val shots: Int = 0,               // goes up by one per photo, for the shutter flash
+    val stats: ScanStats = ScanStats(),
+    val level: List<Boolean> = List(SECTORS) { false },   // directions photographed at eye level
+    val low: List<Boolean> = List(SECTORS) { false },     // and looking down
+    val spots: List<Spot> = emptyList(),
+    val x: Float = 0f,                // where the phone is now, on the floor plan
+    val z: Float = 0f,
+    val heading: Float = (-PI / 2).toFloat(),
+    val prompt: Prompt? = null,
 )
 
-/** One photo: its file and the camera pose (column-major 4x4, camera to world, OpenGL axes, metres). */
-private class Keyframe(val file: String, val pose: FloatArray, val timestampNs: Long, val sharpness: Float)
+/** One saved photo: its file, the camera pose (column-major 4x4, camera to world, OpenGL axes, metres) and how it was taken. */
+private class Keyframe(
+    val file: String,
+    val pose: FloatArray,
+    val timestampNs: Long,
+    val sharpness: Float,
+    val smear: Float,
+    val segment: Int,
+    val turnOnly: Boolean,
+    val walked: Boolean,
+)
 
-/** The plain bytes of a YUV_420_888 camera image, copied so the image can be handed back to ARCore at once. */
-private class RawYuv(image: Image) {
-    val w = image.width
-    val h = image.height
-    private val y = image.planes[0].let { bytes(it) }
-    private val yRow = image.planes[0].rowStride
-    private val u = bytes(image.planes[1])
-    private val v = bytes(image.planes[2])
-    private val uvRow = image.planes[1].rowStride
-    private val uvStep = image.planes[1].pixelStride
+/** A camera frame copied out of ARCore so the image can be handed back at once. Reused from photo to photo. */
+private class Shot {
+    var at = CamPose(0, 0f, 0f, 0f, 0f, 0f, 0f, 1f)
+    val pose = FloatArray(16)
+    val size = IntArray(2)
+    var sharpness = 0f
+    var smear = 0f
+    private var y = ByteArray(0)
+    private var u = ByteArray(0)
+    private var v = ByteArray(0)
+    private var yRow = 0
+    private var uvRow = 0
+    private var uvStep = 0
 
-    private fun bytes(p: Image.Plane) = ByteArray(p.buffer.remaining()).also { p.buffer.duplicate().get(it) }
+    fun fill(image: Image, camera: Camera, at: CamPose, sharpness: Float, smear: Float) {
+        this.at = at
+        this.sharpness = sharpness
+        this.smear = smear
+        camera.pose.toMatrix(pose, 0)
+        size[0] = image.width
+        size[1] = image.height
+        val planes = image.planes
+        y = bytes(planes[0], y)
+        u = bytes(planes[1], u)
+        v = bytes(planes[2], v)
+        yRow = planes[0].rowStride
+        uvRow = planes[1].rowStride
+        uvStep = planes[1].pixelStride
+    }
 
-    fun writeJpeg(file: File, quality: Int) {
-        val nv21 = ByteArray(w * h * 3 / 2)
+    private fun bytes(p: Image.Plane, into: ByteArray): ByteArray {
+        val from = p.buffer.duplicate()
+        val out = if (into.size == from.remaining()) into else ByteArray(from.remaining())
+        from.get(out)
+        return out
+    }
+
+    /** [nv21] is scratch space of at least width * height * 3 / 2 bytes. */
+    fun writeJpeg(file: File, quality: Int, nv21: ByteArray) {
+        val (w, h) = size
         for (row in 0 until h) System.arraycopy(y, row * yRow, nv21, row * w, w)
         var o = w * h
         for (row in 0 until h / 2) {
@@ -104,98 +140,161 @@ private class RawYuv(image: Image) {
 /** A scan in progress. Fields are touched only while holding ArCapture's lock, until stop() hands it over. */
 class Recording internal constructor(val dir: File) {
     private val writer = Executors.newSingleThreadExecutor()
-    private val pending = AtomicInteger()
+    private var nv21 = ByteArray(0)                               // the writer thread's scratch space
+    // one frame being chosen and two waiting to be written: if the writer falls further behind, frames are skipped
+    private val spare = ConcurrentLinkedQueue(List(3) { Shot() })
+    private var held: Shot? = null
+    private val selector = KeyframeSelector()
+    private val turns = TurnMonitor()
     private val frames = ArrayList<Keyframe>()
-    private var intrinsics: FloatArray? = null       // fx, fy, cx, cy in pixels
-    private var size = IntArray(2)
+    private val size = IntArray(2)                                // of the photos, in pixels
+    private var intrinsics: FloatArray? = null                    // fx, fy, cx, cy in pixels
     private val level = BooleanArray(SECTORS)
     private val low = BooleanArray(SECTORS)
-    private val recentSharpness = ArrayDeque<Float>()
-    private var waited = 0
-    private var lastPose: Pose? = null
+    private var levelShown = level.toList()
+    private var lowShown = low.toList()
+    private var spots = emptyList<Spot>()
+    private var lastSpot: CamPose? = null
+    private var segment = 0
+    private var jumps = 0
+    private var lastJumpNs = 0L
+    private var jumpBeforeNs = 0L
+    private var walked = 0
+    private var path = 0f
     private var startNs = 0L
     private var nowNs = 0L
-    private var path = 0f
-    private var shots = 0
+    private var lostSinceNs = 0L
+    private var longestLossNs = 0L
+    internal val dots = DotList(512)                              // where photos were taken, drawn into the camera view
+    internal var tooFast = false
+        private set
+    internal val spinning get() = turns.spinning
+    internal var stats = ScanStats()
+        private set
 
-    internal val frameCount get() = frames.size
-    internal val seconds get() = if (startNs == 0L) 0 else ((nowNs - startNs) / 1_000_000_000L).toInt()
+    /** Two jumps within ten seconds: ARCore is struggling here. */
+    internal fun jumpy(nowNs: Long) = jumpBeforeNs != 0L && nowNs - jumpBeforeNs < 10_000_000_000L
 
-    internal fun tick(timestampNs: Long) {
-        if (startNs == 0L) startNs = timestampNs
-        nowNs = timestampNs
-    }
-
-    internal fun isDue(pose: Pose): Boolean {
-        val last = lastPose ?: return true
-        return frames.size < MAX_FRAMES && (distance(last, pose) >= MIN_STEP_M || angleDeg(last, pose) >= MIN_TURN_DEG)
-    }
-
-    /** Keep this frame if it is about as sharp as the recent ones. Returns its brightness (0..255), or null if no image. */
-    internal fun offer(frame: Frame, camera: Camera): Float? {
-        val image = try {
-            frame.acquireCameraImage()
-        } catch (e: NotYetAvailableException) {
-            return null
+    /**
+     * A tracked camera frame; [followed] is false if ARCore's position jumped to get here.
+     * Returns the image's brightness (0..255) if the image was looked at.
+     */
+    internal fun tracked(frame: Frame, camera: Camera, at: CamPose, followed: Boolean, smear: Float): Float? {
+        clock(at.timeNs)
+        if (lostSinceNs != 0L) endLoss()
+        if (!followed) {
+            jumps++
+            jumpBeforeNs = lastJumpNs
+            lastJumpNs = at.timeNs
+            newSegment(at)
         }
-        image.use {
-            val (sharpness, brightness) = measure(it)
-            val median = recentSharpness.sorted().let { s -> if (s.isEmpty()) 0f else s[s.size / 2] }
-            val sharpEnough = recentSharpness.size < 5 || sharpness >= 0.65f * median ||
-                (waited >= 20 && sharpness >= 0.4f * median)   // after ~20 soft frames, settle for a softer one
-            recentSharpness.addLast(sharpness)
-            if (recentSharpness.size > 30) recentSharpness.removeFirst()
-            if (!sharpEnough || pending.get() >= 3) {           // soft, or the writer is behind: try the next frame
-                waited++
-                return brightness
-            }
-            waited = 0
-            if (intrinsics == null) {
-                val k = camera.imageIntrinsics
-                intrinsics = floatArrayOf(k.focalLength[0], k.focalLength[1], k.principalPoint[0], k.principalPoint[1])
-                size = k.imageDimensions
-            }
-            val pose = camera.pose
-            val name = "%05d.jpg".format(frames.size + 1)
-            frames += Keyframe(name, FloatArray(16).also { m -> pose.toMatrix(m, 0) }, frame.timestamp, sharpness)
-            val raw = RawYuv(it)
-            pending.incrementAndGet()
-            writer.execute {
-                try {
-                    raw.writeJpeg(File(dir, "images/$name"), 92)
-                } finally {
-                    pending.decrementAndGet()
+        turns.update(at)
+        val shot = held ?: spare.poll()
+        val look = if (shot == null) KeyframeSelector.Look.NO else selector.look(at, smear)
+        tooFast = look == KeyframeSelector.Look.TOO_FAST
+        var brightness: Float? = null
+        if (look == KeyframeSelector.Look.YES) {
+            try {
+                frame.acquireCameraImage().use { image ->
+                    val (sharpness, grey) = measure(image)
+                    brightness = grey
+                    if (selector.offer(sharpness)) {
+                        shot!!.fill(image, camera, at, sharpness, smear)
+                        held = shot
+                        if (intrinsics == null) {
+                            intrinsics = camera.imageIntrinsics.let { k -> floatArrayOf(k.focalLength[0], k.focalLength[1], k.principalPoint[0], k.principalPoint[1]) }
+                        }
+                    }
                 }
+            } catch (_: NotYetAvailableException) {
             }
-            lastPose?.let { last -> path += distance(last, pose) }
-            lastPose = pose
-            val f = forward(pose)
-            when {
-                f[1] < -0.3f -> low[sectorOf(f)] = true        // looking down by more than ~17 degrees
-                f[1] < 0.5f -> level[sectorOf(f)] = true       // ceiling shots count for neither ring
-            }
-            shots++
-            return brightness
+        }
+        if (held == null) shot?.let(spare::add)
+        if (selector.ready(at.timeNs)) keep()
+        return brightness
+    }
+
+    internal fun lost(nowNs: Long) {
+        clock(nowNs)
+        tooFast = false
+        if (lostSinceNs == 0L) {
+            lostSinceNs = nowNs
+            newSegment(null)
         }
     }
 
-    internal fun ui(base: CaptureUi) = base.copy(
-        recording = true, frames = frames.size, seconds = seconds, pathMetres = path,
-        level = level.toList(), low = low.toList(), shots = shots,
+    /** The scan is over: saves the frame still being chosen. */
+    internal fun finish() {
+        keep()
+        if (lostSinceNs != 0L) endLoss()
+    }
+
+    private fun endLoss() {
+        longestLossNs = max(longestLossNs, nowNs - lostSinceNs)
+        lostSinceNs = 0L
+        count()
+    }
+
+    private fun count() {
+        stats = ScanStats(frames.size, walked, level.count { it }, low.count { it }, jumps, (longestLossNs / 1_000_000_000L).toInt())
+    }
+
+    private fun clock(timeNs: Long) {
+        if (startNs == 0L) startNs = timeNs
+        nowNs = timeNs
+    }
+
+    /** Poses from here on do not line up with the earlier ones. */
+    private fun newSegment(from: CamPose?) {
+        keep()
+        segment++
+        selector.restart(from)
+        turns.reset()
+        lastSpot = null
+        spots = emptyList()
+        dots.clear()
+        count()
+    }
+
+    private fun keep() {
+        val shot = held ?: return
+        held = null
+        val at = shot.at
+        val turnOnly = selector.saved(at)
+        val counts = !turnOnly && !turns.spinning
+        val name = "%05d.jpg".format(frames.size + 1)
+        shot.size.copyInto(size)
+        frames += Keyframe(name, shot.pose.copyOf(), at.timeNs, shot.sharpness, shot.smear, segment, turnOnly, counts)
+        writer.execute {
+            try {
+                val bytes = shot.size[0] * shot.size[1] * 3 / 2
+                if (nv21.size < bytes) nv21 = ByteArray(bytes)
+                shot.writeJpeg(File(dir, "images/$name"), 92, nv21)
+            } finally {
+                spare.add(shot)
+            }
+        }
+        lastSpot?.let { path += at.distanceTo(it) }
+        lastSpot = at
+        val round = if (counts) roundOf(at) else 0
+        if (counts) walked++
+        if (round == 1) {
+            level[at.sector] = true
+            levelShown = level.toList()
+        } else if (round == 2) {
+            low[at.sector] = true
+            lowShown = low.toList()
+        }
+        spots = spots + Spot(at.x, at.z, round)
+        dots.add(at.x, at.y, at.z)
+        count()
+    }
+
+    internal fun describe(base: CaptureUi) = base.copy(
+        recording = true,
+        seconds = ((nowNs - startNs) / 1_000_000_000L).toInt(),
+        stats = stats, level = levelShown, low = lowShown, spots = spots,
     )
-
-    internal fun hint(): Pair<String, Boolean>? {
-        val levelShare = level.count { it } / SECTORS.toFloat()
-        val lowShare = low.count { it } / SECTORS.toFloat()
-        return when {
-            frames.size >= MAX_FRAMES -> "Photo limit reached — tap stop" to false
-            frames.size >= 12 && path < 0.5f ->
-                "Walk sideways along the walls — turning on the spot gives no depth" to true
-            levelShare >= 0.75f && lowShare < 0.3f -> "Now go round again, lower, tilting down" to false
-            levelShare >= 0.9f && lowShare >= 0.6f && frames.size >= MIN_FRAMES -> "Good coverage — tap stop when done" to false
-            else -> null
-        }
-    }
 
     /** Throws the scan away. Blocks until the writer has stopped; call off the main thread. */
     internal fun discard() {
@@ -214,6 +313,8 @@ class Recording internal constructor(val dir: File) {
             dir.deleteRecursively()
             return false
         }
+        val seconds = (nowNs - startNs) / 1_000_000_000L
+        val s = stats
         // Nerfstudio's transforms.json layout: camera to world, OpenGL axes (x right, y up, z back), world y is up.
         val transforms = JSONObject()
             .put("camera_model", "OPENCV")
@@ -221,6 +322,14 @@ class Recording internal constructor(val dir: File) {
             .put("w", size[0]).put("h", size[1])
             .put("source", "ARCore")
             .put("units", "metres")
+            .put("capture", JSONObject()
+                .put("seconds", seconds)
+                .put("path_m", path)
+                .put("coverage", s.level / SECTORS.toFloat())
+                .put("low_coverage", s.low / SECTORS.toFloat())
+                .put("walked_frames", kept.count { it.walked })
+                .put("jumps", s.jumps)
+                .put("longest_loss_s", s.longestLossS))
             .put("frames", JSONArray(kept.map { kf ->
                 val m = kf.pose
                 JSONObject()
@@ -228,6 +337,10 @@ class Recording internal constructor(val dir: File) {
                     .put("transform_matrix", JSONArray((0 until 4).map { r -> JSONArray((0 until 4).map { c -> m[c * 4 + r] }) }))
                     .put("timestamp_ns", kf.timestampNs)
                     .put("sharpness", kf.sharpness)
+                    .put("blur_px", kf.smear * k[0])
+                    // ARCore's poses only agree with each other within a segment: it jumped or lost track in between
+                    .put("segment", kf.segment)
+                    .put("turn_only", kf.turnOnly)
             }))
         File(dir, "transforms.json").writeText(transforms.toString(2))
         val meta = JSONObject()
@@ -236,8 +349,11 @@ class Recording internal constructor(val dir: File) {
             .put("frames", kept.size)
             .put("seconds", seconds)
             .put("path_m", path)
-            .put("coverage", level.count { it } / SECTORS.toFloat())
-            .put("low_coverage", low.count { it } / SECTORS.toFloat())
+            .put("coverage", s.level / SECTORS.toFloat())
+            .put("low_coverage", s.low / SECTORS.toFloat())
+            .put("walked_frames", kept.count { it.walked })
+            .put("jumps", s.jumps)
+            .put("longest_loss_s", s.longestLossS)
             .put("thumb", kept[kept.size / 3].file)
         File(dir, "meta.json").writeText(meta.toString(2))
         return true
@@ -262,15 +378,21 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
     private val view = FloatArray(16)
     private val mvp = FloatArray(16)
 
-    private var prevPose: Pose? = null
-    private var prevTimeNs = 0L
-    private var tooFastUntilNs = 0L
+    // the rest is the GL thread's
+    private val stream = PoseStream()
+    private val prompts = Steady<Prompt>(PROMPT_HOLD_NS)
+    private val nearest = FloatArray(48)
+    private var scenePoints = 0
+    private var sceneDistance = DEFAULT_SCENE_M
+    private var exposureS = DEFAULT_EXPOSURE_S
     private var brightness = 128f
+    private var dark = false
+    private var levelSinceNs = 0L
+    private var frameNs = 0L
     private var frameNo = 0L
 
     private val lock = Any()
     private var recording: Recording? = null
-    private val trail = DotList(512)
 
     /** Starts or resumes ARCore. Call from onResume, with the camera permission granted. */
     fun resume() {
@@ -287,18 +409,18 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
             s.resume()
             resumed = true
             geometryDirty = true
-            _ui.value = _ui.value.copy(running = true, error = null)
+            _ui.update { it.copy(running = true, error = null) }
         } catch (e: UnavailableException) {
-            _ui.value = _ui.value.copy(running = false, error = unavailableMessage(e))
+            _ui.update { it.copy(running = false, error = unavailableMessage(e)) }
         } catch (e: CameraNotAvailableException) {
-            _ui.value = _ui.value.copy(running = false, error = "The camera is in use by another app. Close it and try again.")
+            _ui.update { it.copy(running = false, error = "The camera is in use by another app. Close it and try again.") }
         }
     }
 
     fun pause() {
         resumed = false
         session?.pause()
-        _ui.value = _ui.value.copy(running = false)
+        _ui.update { it.copy(running = false) }
     }
 
     fun close() {
@@ -308,14 +430,14 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
 
     fun start(dir: File) = synchronized(lock) {
         recording = Recording(dir)
-        trail.clear()
     }
 
     /** Ends the scan and hands it over for saving (Recording.save, off the main thread). */
     fun stop(): Recording? = synchronized(lock) {
         val r = recording
         recording = null
-        _ui.value = _ui.value.copy(recording = false)
+        r?.finish()
+        _ui.update { it.copy(recording = false, prompt = null) }
         r
     }
 
@@ -328,7 +450,9 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
             .maxByOrNull { it.imageSize.width.toLong() * it.imageSize.height }
             ?.let { s.cameraConfig = it }
         s.configure(Config(s).apply {
-            focusMode = Config.FocusMode.AUTO              // ARCore's default fixed focus blurs anything near
+            // Fixed focus is what ARCore's tracking is calibrated for, and it keeps the lens the same for every photo.
+            // A room's surfaces are far enough away to be sharp with it.
+            focusMode = Config.FocusMode.FIXED
             updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
             lightEstimationMode = Config.LightEstimationMode.DISABLED
             planeFindingMode = Config.PlaneFindingMode.DISABLED
@@ -363,7 +487,7 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
         val frame = try {
             s.update()
         } catch (e: CameraNotAvailableException) {
-            _ui.value = _ui.value.copy(error = "The camera stopped. Leave this screen and open it again.")
+            _ui.update { it.copy(error = "The camera stopped. Leave this screen and open it again.") }
             return
         }
         background.draw(frame)
@@ -375,41 +499,95 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
             camera.getViewMatrix(view, 0)
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
             frame.acquirePointCloud().use { pc ->
-                dots.draw(pc.points, pc.points.remaining() / 4, mvp, MINT, 36f)
+                val count = pc.points.remaining() / 4
+                dots.draw(pc.points, count, mvp, MINT, 36f)
+                lookAtScene(pc.points, count, camera.pose)
             }
-            synchronized(lock) { dots.draw(trail.buffer, trail.count, mvp, VIOLET, 70f) }
+            synchronized(lock) { recording?.dots?.let { dots.draw(it.buffer, it.count, mvp, VIOLET, 70f) } }
         }
-        step(frame, camera, tracking)
+        if (frame.timestamp != frameNs) {    // the screen refreshes faster than the camera: only new images count
+            frameNs = frame.timestamp
+            step(frame, camera, tracking)
+        }
+    }
+
+    /** How many things ARCore can see to hold on to, and how far away they typically are. */
+    private fun lookAtScene(points: FloatBuffer, count: Int, cam: Pose) {
+        val every = max(1, count / nearest.size)
+        var n = 0
+        var i = 0
+        while (i < count && n < nearest.size) {
+            val dx = points.get(i * 4) - cam.tx()
+            val dy = points.get(i * 4 + 1) - cam.ty()
+            val dz = points.get(i * 4 + 2) - cam.tz()
+            nearest[n++] = sqrt(dx * dx + dy * dy + dz * dz)
+            i += every
+        }
+        nearest.sort(0, n)
+        scenePoints = count
+        sceneDistance = if (n >= 8) max(0.2f, nearest[n / 2]) else DEFAULT_SCENE_M
     }
 
     private fun step(frame: Frame, camera: Camera, tracking: Boolean) {
         val now = frame.timestamp
-        val pose = camera.pose
-        prevPose?.let { p ->
-            val dt = (now - prevTimeNs) / 1e9f
-            if (tracking && dt > 0f && (angleDeg(p, pose) / dt > 70f || distance(p, pose) / dt > 0.8f)) {
-                tooFastUntilNs = now + 700_000_000L
-            }
-        }
-        val calm = prevPose?.let { p ->
-            val dt = (now - prevTimeNs) / 1e9f
-            dt > 0f && angleDeg(p, pose) / dt < MAX_TURN_SPEED && distance(p, pose) / dt < MAX_MOVE_SPEED
-        } ?: false
-        prevPose = if (tracking) pose else null
-        prevTimeNs = now
         frameNo++
+        val at = camera.pose.let { CamPose(now, it.tx(), it.ty(), it.tz(), it.qx(), it.qy(), it.qz(), it.qw()) }
+        val followed = !tracking || stream.follows(at)
+        if (!tracking) stream.reset()
+        val sometimes = frameNo % 15 == 0L
+        if (sometimes) readExposure(frame)
+        val smear = smear(stream.turnRate, stream.moveRate, exposureS, sceneDistance)
 
         synchronized(lock) {
             val r = recording
-            var measured = false
-            if (r != null && tracking) {
-                r.tick(now)
-                if (calm && r.isDue(pose)) {
-                    r.offer(frame, camera)?.let { brightness = it; measured = true }
-                }
+            val measured = when {
+                r == null -> null
+                tracking -> r.tracked(frame, camera, at, followed, smear)
+                else -> null.also { r.lost(now) }
             }
-            if (!measured && frameNo % 15 == 0L) measureBrightness(frame)
-            if (frameNo % 2 == 0L || r != null) publish(camera, tracking, now, r)
+            if (measured != null) brightness = measured else if (sometimes) measureBrightness(frame)
+            dark = brightness < if (dark) 48f else 38f
+            // round 2 only counts photos that look down: remind after a few seconds of looking straight ahead
+            if (r?.stats?.stage != Stage.ROUND_2 || at.pitch <= LOW_PITCH) levelSinceNs = 0L else if (levelSinceNs == 0L) levelSinceNs = now
+            val prompt = if (r == null) null else prompts.update(problem(camera, tracking, at, r, now), now)
+            _ui.update { old ->
+                val base = old.copy(
+                    running = true, tracking = tracking, bright = !dark, prompt = prompt,
+                    sideways = if (tracking) at.roll < 0.5f else old.sideways,
+                    x = if (tracking) at.x else old.x,
+                    z = if (tracking) at.z else old.z,
+                    heading = if (tracking) at.heading else old.heading,
+                )
+                r?.describe(base) ?: base.copy(recording = false)
+            }
+        }
+    }
+
+    private fun problem(camera: Camera, tracking: Boolean, at: CamPose, r: Recording, now: Long): Prompt? = when {
+        !tracking -> when (camera.trackingFailureReason) {
+            TrackingFailureReason.EXCESSIVE_MOTION -> Prompt.LOST_FAST
+            TrackingFailureReason.INSUFFICIENT_FEATURES -> Prompt.LOST_BLANK
+            TrackingFailureReason.INSUFFICIENT_LIGHT -> Prompt.LOST_DARK
+            else -> Prompt.LOST
+        }
+        r.jumpy(now) -> Prompt.JUMPY
+        r.tooFast -> Prompt.TOO_FAST
+        dark -> Prompt.TOO_DARK
+        at.roll >= 0.5f -> Prompt.UPRIGHT
+        scenePoints >= 8 && sceneDistance < 0.5f -> Prompt.TOO_CLOSE
+        scenePoints < 5 -> Prompt.BLANK
+        roundOf(at) == 0 -> Prompt.TOO_HIGH
+        r.spinning -> Prompt.SPINNING
+        levelSinceNs != 0L && now - levelSinceNs > 4_000_000_000L -> Prompt.TILT_DOWN
+        else -> null
+    }
+
+    private fun readExposure(frame: Frame) {
+        try {
+            val ns = frame.imageMetadata.getLong(ImageMetadata.SENSOR_EXPOSURE_TIME)
+            if (ns > 0) exposureS = ns / 1e9f
+        } catch (_: NotYetAvailableException) {
+        } catch (_: MetadataNotFoundException) {
         }
     }
 
@@ -418,34 +596,6 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
             frame.acquireCameraImage().use { brightness = measure(it).second }
         } catch (_: NotYetAvailableException) {
         }
-    }
-
-    private fun publish(camera: Camera, tracking: Boolean, now: Long, r: Recording?) {
-        if (r != null && trail.count < r.frameCount) {   // a photo was just taken from here
-            val c = camera.pose
-            trail.add(c.tx(), c.ty(), c.tz())
-        }
-        val (hint, warn) = when {
-            !tracking -> trackingHint(camera) to (camera.trackingFailureReason != TrackingFailureReason.NONE)
-            now < tooFastUntilNs -> "Slow down" to true
-            brightness < 40f -> "Too dark — turn on the lights" to true
-            r == null -> "Hold the phone level, then tap record" to false
-            else -> r.hint() ?: ("Walk slowly along the walls, facing into the room" to false)
-        }
-        val base = _ui.value.copy(
-            running = true, tracking = tracking, hint = hint, warn = warn,
-            heading = sectorOf(forward(camera.pose)),
-        )
-        _ui.value = r?.ui(base) ?: base.copy(recording = false)
-    }
-
-    private fun trackingHint(camera: Camera) = when (camera.trackingFailureReason) {
-        TrackingFailureReason.INSUFFICIENT_LIGHT -> "Too dark — turn on the lights"
-        TrackingFailureReason.EXCESSIVE_MOTION -> "Moving too fast — slow down"
-        TrackingFailureReason.INSUFFICIENT_FEATURES -> "Point at furniture or the floor, not a blank wall"
-        TrackingFailureReason.CAMERA_UNAVAILABLE -> "Camera busy — close other camera apps"
-        TrackingFailureReason.BAD_STATE -> "Tracking lost — go back to where you were"
-        else -> "Move the phone slowly to start tracking"
     }
 
     private fun unavailableMessage(e: UnavailableException) = when (e) {
@@ -463,26 +613,6 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
     }
 }
 
-// ---- small geometry and image helpers ----
-
-private fun distance(a: Pose, b: Pose): Float {
-    val dx = a.tx() - b.tx(); val dy = a.ty() - b.ty(); val dz = a.tz() - b.tz()
-    return sqrt(dx * dx + dy * dy + dz * dz)
-}
-
-private fun angleDeg(a: Pose, b: Pose): Float {
-    val dot = abs(a.qx() * b.qx() + a.qy() * b.qy() + a.qz() * b.qz() + a.qw() * b.qw())
-    return (2.0 * acos(min(1f, dot).toDouble()) * 180.0 / PI).toFloat()
-}
-
-/** Direction the camera looks, in world coordinates (ARCore cameras look along their -z). */
-private fun forward(p: Pose): FloatArray = p.zAxis.let { floatArrayOf(-it[0], -it[1], -it[2]) }
-
-private fun sectorOf(f: FloatArray): Int {
-    val a = atan2(f[0].toDouble(), -f[2].toDouble())               // -pi..pi around the vertical
-    return (((a + PI) / (2 * PI)) * SECTORS).toInt().coerceIn(0, SECTORS - 1)
-}
-
 /** Sharpness (variance of the Laplacian) and mean brightness of the grey image, from a sparse grid of pixels. */
 private fun measure(image: Image): Pair<Float, Float> {
     val plane = image.planes[0]
@@ -492,10 +622,10 @@ private fun measure(image: Image): Pair<Float, Float> {
     var sumSq = 0.0
     var grey = 0.0
     var n = 0
-    var y = 4
-    while (y < image.height - 4) {
-        var x = 4
-        while (x < image.width - 4) {
+    var y = 6
+    while (y < image.height - 6) {
+        var x = 6
+        while (x < image.width - 6) {
             val i = y * rs + x
             val c = buf.get(i).toInt() and 0xFF
             val lap = 4 * c - (buf.get(i - 1).toInt() and 0xFF) - (buf.get(i + 1).toInt() and 0xFF) -
@@ -504,9 +634,9 @@ private fun measure(image: Image): Pair<Float, Float> {
             sumSq += lap.toDouble() * lap
             grey += c
             n++
-            x += 4
+            x += 6
         }
-        y += 4
+        y += 6
     }
     if (n == 0) return 0f to 0f
     val mean = sum / n

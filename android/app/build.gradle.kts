@@ -14,6 +14,11 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
+        // First-run defaults for Settings. Override without editing this file: ./gradlew assembleDebug -PROOM_SPLAT_API_KEY=...
+        val apiUrl = providers.gradleProperty("ROOM_SPLAT_API_URL").getOrElse("https://adityakb2005--room-splat-api.us-east.modal.run")
+        val apiKey = providers.gradleProperty("ROOM_SPLAT_API_KEY").getOrElse("")
+        buildConfigField("String", "API_URL", "\"$apiUrl\"")
+        buildConfigField("String", "API_KEY", "\"$apiKey\"")
     }
 
     buildTypes {
@@ -26,7 +31,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
 }
 
 kotlin {
@@ -42,4 +50,9 @@ dependencies {
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
     implementation("com.google.ar:core:1.57.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")   // the android.jar on the test classpath only has stubs
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

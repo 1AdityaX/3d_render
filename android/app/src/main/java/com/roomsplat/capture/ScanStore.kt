@@ -8,33 +8,67 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.math.roundToInt
 
-/** One scan on disk: <root>/<id>/images/00001.jpg ..., transforms.json, meta.json and, once added, tour.html. */
+/** A scan's copy on the server, kept in meta.json so that a restarted app picks up where it was. */
+data class TourRecord(
+    val serverId: String,
+    val state: State,
+    val zipBytes: Long,               // size of the zip being uploaded; a zip of another size is not the same upload
+    val chunkBytes: Long,
+    val error: String? = null,        // why there is no tour, when FAILED
+    val metrics: Map<String, String> = emptyMap(),
+    val warnings: List<String> = emptyList(),
+) {
+    enum class State { UPLOADING, PROCESSING, DONE, FAILED }
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", serverId).put("state", state.name).put("zip_bytes", zipBytes).put("chunk_bytes", chunkBytes)
+        .put("error", error).put("metrics", JSONObject(metrics)).put("warnings", JSONArray(warnings))
+
+    companion object {
+        fun parse(j: JSONObject) = TourRecord(
+            serverId = j.getString("id"),
+            state = State.valueOf(j.getString("state")),
+            zipBytes = j.getLong("zip_bytes"),
+            chunkBytes = j.getLong("chunk_bytes"),
+            error = if (j.isNull("error")) null else j.getString("error"),
+            metrics = j.getJSONObject("metrics").let { m -> m.keys().asSequence().associateWith(m::getString) },
+            warnings = j.getJSONArray("warnings").let { a -> (0 until a.length()).map(a::getString) },
+        )
+    }
+}
+
+/** One scan on disk: <root>/<id>/images/00001.jpg ..., transforms.json, meta.json and, once made, tour.html and floorplan.jpg. */
 data class Scan(
     val id: String,
     val dir: File,
     val name: String,
     val createdMs: Long,
-    val frames: Int,
     val seconds: Int,
     val pathMetres: Float,
-    val coverage: Float,      // share of headings photographed at eye level, 0..1
-    val lowCoverage: Float,   // the same, looking down
+    val stats: ScanStats,
     val thumb: File?,
+    val tourRecord: TourRecord?,
+    val hasTour: Boolean,
+    val hasPlan: Boolean,
 ) {
     val images get() = File(dir, "images")
     val tour get() = File(dir, "tour.html")
-    val hasTour get() = tour.exists()
+    val plan get() = File(dir, "floorplan.jpg")
 }
 
+/** The scans on this phone. Everything that changes them runs on the main thread. */
 class ScanStore(private val context: Context) {
     private val root = File(context.getExternalFilesDir(null) ?: context.filesDir, "scans").apply {
         mkdirs()
@@ -62,23 +96,35 @@ class ScanStore(private val context: Context) {
         return generateSequence(1) { it + 1 }.map { "Room $it" }.first { it !in used }
     }
 
-    fun rename(scan: Scan, name: String) {
-        val file = File(scan.dir, "meta.json")
-        file.writeText(JSONObject(file.readText()).put("name", name.trim()).toString(2))
-        refresh()
-    }
+    fun rename(scan: Scan, name: String) = edit(scan.id) { it.put("name", name.trim()) }
+
+    fun setTour(id: String, record: TourRecord?) = edit(id) { it.put("tour", record?.toJson()) }
 
     fun delete(scan: Scan) {
         scan.dir.deleteRecursively()
+        uploadZip(scan).delete()
         refresh()
     }
 
-    /** Zip of the photos and camera poses, laid out as the Colab notebook expects. JPEGs are stored, not recompressed. */
-    suspend fun exportZip(scan: Scan): File = withContext(Dispatchers.IO) {
-        val outDir = File(context.cacheDir, "exports").apply { deleteRecursively(); mkdirs() }
-        val folder = scan.name.replace(Regex("[^A-Za-z0-9_-]+"), "_").trim('_').ifEmpty { scan.id }
-        val zip = File(outDir, "$folder.zip")
-        ZipOutputStream(zip.outputStream().buffered()).use { out ->
+    /** Changes a scan's meta.json, if the scan still exists. The file is swapped in whole: a scan without it counts as broken. */
+    private fun edit(id: String, change: (JSONObject) -> Unit) {
+        val file = File(root, "$id/meta.json")
+        if (!file.exists()) return
+        val tmp = File(root, "$id/meta.json.tmp")
+        tmp.writeText(JSONObject(file.readText()).also(change).toString(2))
+        tmp.renameTo(file)
+        refresh()
+    }
+
+    /** Where the zip of a scan waits while it is being uploaded. */
+    fun uploadZip(scan: Scan) = File(context.cacheDir, "uploads/${scan.id}.zip")
+
+    /** Zip of the photos and camera poses, laid out as the server expects. JPEGs are stored, not recompressed. */
+    suspend fun writeZip(scan: Scan, zip: File) = withContext(Dispatchers.IO) {
+        val folder = fileName(scan)
+        val part = File(zip.path + ".part")
+        part.parentFile!!.mkdirs()
+        ZipOutputStream(part.outputStream().buffered()).use { out ->
             out.setLevel(Deflater.NO_COMPRESSION)
             val files = listOf(File(scan.dir, "transforms.json")) + scan.images.listFiles().orEmpty().sorted()
             for (f in files) {
@@ -87,15 +133,25 @@ class ScanStore(private val context: Context) {
                 out.closeEntry()
             }
         }
-        zip
+        if (!part.renameTo(zip)) throw IOException("could not write ${zip.name}")
     }
 
-    /** Copy the .html tour the notebook made into the scan, so it opens offline. */
-    suspend fun importTour(scan: Scan, uri: Uri) = withContext(Dispatchers.IO) {
-        val tmp = File(scan.dir, "tour.html.part")
-        context.contentResolver.openInputStream(uri)!!.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-        tmp.renameTo(scan.tour)
-        withContext(Dispatchers.Main) { refresh() }
+    /** The same zip, named after the scan, for sharing by hand. */
+    suspend fun exportZip(scan: Scan): File {
+        val outDir = File(context.cacheDir, "exports").apply { deleteRecursively() }
+        return File(outDir, "${fileName(scan)}.zip").also { writeZip(scan, it) }
+    }
+
+    private fun fileName(scan: Scan) = scan.name.replace(Regex("[^A-Za-z0-9_-]+"), "_").trim('_').ifEmpty { scan.id }
+
+    /** Copy a tour .html made elsewhere into the scan, so it opens offline. */
+    suspend fun importTour(scan: Scan, uri: Uri) {
+        withContext(Dispatchers.IO) {
+            val tmp = File(scan.dir, "tour.html.part")
+            context.contentResolver.openInputStream(uri)!!.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+            tmp.renameTo(scan.tour)
+        }
+        refresh()
     }
 
     private fun load(): List<Scan> = root.listFiles().orEmpty()
@@ -103,17 +159,26 @@ class ScanStore(private val context: Context) {
             val meta = File(dir, "meta.json").takeIf { it.exists() } ?: return@mapNotNull null
             runCatching {
                 val j = JSONObject(meta.readText())
+                val frames = j.getInt("frames")
                 Scan(
                     id = dir.name,
                     dir = dir,
                     name = j.getString("name"),
                     createdMs = j.getLong("created_ms"),
-                    frames = j.getInt("frames"),
                     seconds = j.getInt("seconds"),
                     pathMetres = j.getDouble("path_m").toFloat(),
-                    coverage = j.getDouble("coverage").toFloat(),
-                    lowCoverage = j.getDouble("low_coverage").toFloat(),
+                    stats = ScanStats(
+                        frames = frames,
+                        walked = j.optInt("walked_frames", frames),     // scans from before these were recorded
+                        level = (j.getDouble("coverage") * SECTORS).roundToInt(),
+                        low = (j.getDouble("low_coverage") * SECTORS).roundToInt(),
+                        jumps = j.optInt("jumps"),
+                        longestLossS = j.optInt("longest_loss_s"),
+                    ),
                     thumb = File(dir, "images/" + j.getString("thumb")).takeIf { it.exists() },
+                    tourRecord = j.optJSONObject("tour")?.let(TourRecord::parse),
+                    hasTour = File(dir, "tour.html").exists(),
+                    hasPlan = File(dir, "floorplan.jpg").exists(),
                 )
             }.getOrNull()
         }

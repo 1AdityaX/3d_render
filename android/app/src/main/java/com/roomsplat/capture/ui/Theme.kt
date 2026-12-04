@@ -20,6 +20,7 @@ import java.io.File
 
 val Violet = Color(0xFF7C5CFF)
 val Mint = Color(0xFF3DDC97)
+val Lilac = Color(0xFFA892FF)
 val Amber = Color(0xFFFFB547)
 val RecordRed = Color(0xFFFF4D4F)
 
@@ -46,14 +47,14 @@ private val colors = darkColorScheme(
 @Composable
 fun RoomScanTheme(content: @Composable () -> Unit) = MaterialTheme(colorScheme = colors, content = content)
 
-/** A photo from disk, decoded small enough for maxPx, cropped to fill. */
+/** A picture from disk, decoded small enough for maxPx; cropped to fill unless told otherwise. */
 @Composable
-fun Thumbnail(file: File?, maxPx: Int, modifier: Modifier = Modifier) {
+fun Thumbnail(file: File?, maxPx: Int, modifier: Modifier = Modifier, scale: ContentScale = ContentScale.Crop) {
     val bitmap by produceState<Bitmap?>(null, file) {
         value = file?.let { withContext(Dispatchers.IO) { decode(it, maxPx) } }
     }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant)) {
-        bitmap?.let { Image(it.asImageBitmap(), null, Modifier.matchParentSize(), contentScale = ContentScale.Crop) }
+        bitmap?.let { Image(it.asImageBitmap(), null, Modifier.matchParentSize(), contentScale = scale) }
     }
 }
 

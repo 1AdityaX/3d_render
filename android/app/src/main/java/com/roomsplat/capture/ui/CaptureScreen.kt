@@ -1,19 +1,29 @@
 package com.roomsplat.capture.ui
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.opengl.GLSurfaceView
+import android.os.Build
+import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,22 +32,30 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,51 +69,70 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roomsplat.capture.ArCapture
 import com.roomsplat.capture.CaptureUi
-import com.roomsplat.capture.MIN_FRAMES
+import com.roomsplat.capture.Grade
+import com.roomsplat.capture.MAX_FRAMES
+import com.roomsplat.capture.ROUND_1_SECTORS
+import com.roomsplat.capture.ROUND_2_SECTORS
 import com.roomsplat.capture.Recording
-import com.roomsplat.capture.SECTORS
+import com.roomsplat.capture.ScanStats
 import com.roomsplat.capture.ScanStore
+import com.roomsplat.capture.Stage
+import com.roomsplat.capture.assess
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private fun cameraAllowed(context: Context) =
+    ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
 @Composable
 fun CaptureScreen(store: ScanStore, onClose: () -> Unit, onSaved: (String) -> Unit) {
-    val context = LocalContext.current
+    val activity = LocalActivity.current!!
     CaptureWindow()
-    var permitted by remember {
-        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+    var allowed by remember { mutableStateOf(cameraAllowed(activity)) }
+    var viaSettings by remember { mutableStateOf(false) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        allowed = it
+        // after "don't ask again" Android no longer shows its dialog; only the system settings can allow the camera
+        viaSettings = !it && !activity.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
     }
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permitted = it }
-    LaunchedEffect(Unit) { if (!permitted) ask.launch(Manifest.permission.CAMERA) }
-    if (permitted) {
+    LaunchedEffect(Unit) { if (!allowed) ask.launch(Manifest.permission.CAMERA) }
+    LifecycleResumeEffect(Unit) {       // the permission may have been given in the system settings meanwhile
+        allowed = cameraAllowed(activity)
+        onPauseOrDispose { }
+    }
+    if (allowed) {
         Scanner(store, onClose, onSaved)
     } else {
         BackHandler(onBack = onClose)
         Message(
             "Room Scan needs the camera to photograph the room.",
-            action = "Allow camera" to { ask.launch(Manifest.permission.CAMERA) },
+            action = if (viaSettings) {
+                "Open settings" to {
+                    activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", activity.packageName, null)))
+                }
+            } else {
+                "Allow camera" to { ask.launch(Manifest.permission.CAMERA) }
+            },
             onClose = onClose,
         )
     }
@@ -117,6 +154,7 @@ private fun Scanner(store: ScanStore, onClose: () -> Unit, onSaved: (String) -> 
     val ui by capture.ui.collectAsStateWithLifecycle()
     var saving by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf(false) }
+    var guide by remember { mutableStateOf(false) }
     val saved by rememberUpdatedState(onSaved)
 
     fun save(r: Recording) {
@@ -162,70 +200,71 @@ private fun Scanner(store: ScanStore, onClose: () -> Unit, onSaved: (String) -> 
     fun onShutter() {
         when {
             !ui.recording -> capture.start(store.newScanDir())
-            ui.frames < MIN_FRAMES -> asking = true
-            else -> capture.stop()?.let(::save)
+            assess(ui.stats).grade == Grade.GOOD -> capture.stop()?.let(::save)
+            else -> asking = true
         }
     }
 
-    fun onCloseTapped() = if (ui.recording && ui.frames > 0) asking = true else {
+    fun onCloseTapped() = if (ui.recording && ui.stats.frames > 0) asking = true else {
         capture.stop()?.let(::discard)
         onClose()
     }
 
     BackHandler { onCloseTapped() }
+    Haptics(ui)
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView({ glView }, Modifier.fillMaxSize())
-        ShutterFlash(ui.shots)
+        ShutterFlash(ui.stats.frames)
 
         Box(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
-            RoundIcon(Modifier.align(Alignment.TopStart), ::onCloseTapped) {
-                Icon(Icons.Filled.Close, "Close", tint = Color.White)
+            RoundButton(Modifier.align(Alignment.TopStart), ::onCloseTapped) { Icon(Icons.Filled.Close, "Close", tint = Color.White) }
+            if (ui.recording) {
+                Steps(ui, Modifier.align(Alignment.TopCenter))
+                Column(Modifier.align(Alignment.BottomStart), horizontalAlignment = Alignment.CenterHorizontally) {
+                    MiniMap(ui.level, ui.low, ui.spots, ui.x, ui.z, ui.heading, Modifier.size(148.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Legend(Mint, "Round 1")
+                        Legend(Lilac, "Round 2")
+                    }
+                }
+                Row(Modifier.align(Alignment.BottomCenter), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(RecordRed))
+                        Spacer(Modifier.width(6.dp))
+                        Text("%d:%02d".format(ui.seconds / 60, ui.seconds % 60), color = Color.White, fontSize = 13.sp)
+                    }
+                    Chip { Text("${ui.stats.frames} photos", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
+                }
+            } else {
+                RoundButton(Modifier.align(Alignment.TopEnd), { guide = true }) {
+                    Text("?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                }
+                GetReady(ui, Modifier.align(Alignment.Center))
             }
-            Column(Modifier.align(Alignment.TopCenter), horizontalAlignment = Alignment.CenterHorizontally) {
-                StatusChips(ui)
-                Spacer(Modifier.height(10.dp))
-                HintPill(ui.hint, ui.warn)
-            }
-            Column(
-                Modifier.align(Alignment.CenterEnd),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                ShutterButton(ui.recording, enabled = ui.running && ui.tracking || ui.recording, onClick = ::onShutter)
+            val done = ui.recording && ui.stats.stage == Stage.DONE
+            Column(Modifier.align(Alignment.CenterEnd).width(84.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                ShutterButton(ui.recording, done, enabled = ui.recording || ui.running && ui.tracking && ui.sideways, onClick = ::onShutter)
                 Spacer(Modifier.height(8.dp))
-                Text(if (ui.recording) "Stop" else "Record", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            }
-            Column(Modifier.align(Alignment.BottomStart), horizontalAlignment = Alignment.CenterHorizontally) {
-                CoverageRing(ui)
-                Spacer(Modifier.height(6.dp))
-                Text("Coverage", color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
+                Text(
+                    if (ui.recording) "Finish" else "Start",
+                    color = if (done) Mint else Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                )
             }
         }
 
+        if (guide) GuideScreen("Back to the camera", onDone = { guide = false }, onClose = { guide = false })
         ui.error?.let { Message(it, action = null, onClose = onClose) }
         if (saving) Saving()
     }
 
     if (asking) {
-        val few = ui.frames < MIN_FRAMES
-        AlertDialog(
-            onDismissRequest = { asking = false },
-            title = { Text(if (few) "Only ${ui.frames} photos" else "Finish this scan?") },
-            text = {
-                Text(
-                    if (few) "The 3D tour needs at least $MIN_FRAMES. Keep walking along the walls, or save it anyway."
-                    else "Save the ${ui.frames} photos taken so far, or throw them away."
-                )
-            },
-            confirmButton = {
-                TextButton({ asking = false; capture.stop()?.let(::save) }) { Text("Save") }
-            },
-            dismissButton = {
-                Row {
-                    TextButton({ asking = false; capture.stop()?.let(::discard); onClose() }) { Text("Discard") }
-                    TextButton({ asking = false }) { Text("Keep scanning") }
-                }
-            },
+        StopDialog(
+            ui.stats,
+            onKeep = { asking = false },
+            onFinish = { asking = false; capture.stop()?.let(::save) },
+            onDiscard = { asking = false; capture.stop()?.let(::discard); onClose() },
         )
     }
 }
@@ -249,19 +288,106 @@ private fun CaptureWindow() {
     }
 }
 
+/** A light tick for every photo, a firm buzz when something needs attention, a double tap when a round is done. */
 @Composable
-private fun StatusChips(ui: CaptureUi) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (ui.recording) {
-            Chip {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(RecordRed))
-                Spacer(Modifier.width(6.dp))
-                Text("%d:%02d".format(ui.seconds / 60, ui.seconds % 60), color = Color.White, fontSize = 13.sp)
-            }
-            val enough by animateColorAsState(if (ui.frames >= MIN_FRAMES) Mint else Color.White, label = "count")
-            Chip { Text("${ui.frames} photos", color = enough, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
-            Chip { Text("%.1f m".format(ui.pathMetres), color = Color.White, fontSize = 13.sp) }
+private fun Haptics(ui: CaptureUi) {
+    val view = LocalView.current
+    LaunchedEffect(ui.stats.frames) {
+        if (ui.recording && ui.stats.frames > 0) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+    }
+    LaunchedEffect(ui.prompt) {
+        if (ui.prompt != null) {
+            view.performHapticFeedback(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS)
         }
+    }
+    LaunchedEffect(ui.stats.stage) {
+        if (ui.recording && ui.stats.stage != Stage.ROUND_1) {
+            view.performHapticFeedback(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.LONG_PRESS)
+        }
+    }
+}
+
+/** Before recording: what has to be right first, and how to begin. */
+@Composable
+private fun GetReady(ui: CaptureUi, modifier: Modifier) {
+    Column(
+        modifier.widthIn(max = 400.dp).clip(RoundedCornerShape(24.dp)).background(Color.Black.copy(alpha = 0.62f)).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("Get ready", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+        Ready(ui.tracking, "The camera has found the room", "Move the phone slowly from side to side", busy = true)
+        Ready(ui.bright, "Enough light", "Too dark: turn on the lights")
+        Ready(ui.sideways, "Phone held sideways", "Turn the phone sideways")
+        Text(
+            "Stand near a wall, facing into the room. Tap Start, then step sideways along the walls.",
+            color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp,
+        )
+    }
+}
+
+@Composable
+private fun Ready(ok: Boolean, good: String, bad: String, busy: Boolean = false) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            when {
+                ok -> Icon(Icons.Filled.CheckCircle, null, tint = Mint)
+                busy -> CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+                else -> Icon(Icons.Filled.Warning, null, tint = Amber)
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(if (ok) good else bad, color = if (ok || busy) Color.White else Amber, fontSize = 16.sp)
+    }
+}
+
+/** While recording: which round this is, what to do, and how far along it is. A problem takes over the same spot. */
+@Composable
+private fun Steps(ui: CaptureUi, modifier: Modifier) {
+    Column(modifier.widthIn(max = 430.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        AnimatedContent(ui.prompt to ui.stats.stage, transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(150)) }, label = "step") { (problem, round) ->
+            val (label, title, detail) = when {
+                problem != null -> Triple("", problem.title, problem.detail)
+                ui.stats.frames >= MAX_FRAMES -> Triple("", "Photo limit reached", "Tap Finish")
+                round == Stage.ROUND_1 -> Triple("ROUND 1 OF 2 · EYE LEVEL", "Step sideways along the walls", "Face into the room and go all the way round")
+                round == Stage.ROUND_2 -> Triple("ROUND 2 OF 2 · LOWER", "Go round again, tilted down", "Hold the phone at chest height so the floor is in view")
+                else -> Triple("BOTH ROUNDS DONE", "The scan looks good", "Tap Finish, or keep going for more detail")
+            }
+            val warn = problem != null
+            Column(
+                Modifier.clip(RoundedCornerShape(20.dp))
+                    .background(if (warn) Amber.copy(alpha = 0.95f) else Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (label.isNotEmpty()) {
+                    Text(label, color = if (round == Stage.DONE) Mint else Color.White.copy(alpha = 0.7f), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                }
+                Text(title, color = if (warn) Color.Black else Color.White, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+                Text(detail, color = if (warn) Color.Black.copy(alpha = 0.8f) else Color.White.copy(alpha = 0.8f), fontSize = 14.sp, textAlign = TextAlign.Center)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.width(240.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            RoundBar(ui.stats.level / ROUND_1_SECTORS.toFloat(), Mint, Modifier.weight(1f))
+            RoundBar(ui.stats.low / ROUND_2_SECTORS.toFloat(), Lilac, Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun RoundBar(share: Float, colour: Color, modifier: Modifier) {
+    val shown by animateFloatAsState(share.coerceIn(0f, 1f), label = "round")
+    Box(modifier.height(6.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.5f))) {
+        Box(Modifier.fillMaxHeight().fillMaxWidth(shown).clip(CircleShape).background(colour))
+    }
+}
+
+@Composable
+private fun Legend(colour: Color, text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(colour))
+        Spacer(Modifier.width(4.dp))
+        Text(text, color = Color.White, fontSize = 11.sp)
     }
 }
 
@@ -274,54 +400,57 @@ private fun Chip(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun HintPill(text: String, warn: Boolean) {
-    val bg by animateColorAsState(if (warn) Amber.copy(alpha = 0.92f) else Color.Black.copy(alpha = 0.55f), label = "hint")
-    Text(
-        text,
-        color = if (warn) Color.Black else Color.White,
-        fontSize = 15.sp,
-        fontWeight = FontWeight.Medium,
-        textAlign = TextAlign.Center,
-        modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(bg).padding(horizontal = 18.dp, vertical = 10.dp),
-    )
-}
-
-@Composable
-private fun ShutterButton(recording: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun ShutterButton(recording: Boolean, done: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val inner by animateDpAsState(if (recording) 28.dp else 58.dp, label = "shutter")
     val corner by animateDpAsState(if (recording) 8.dp else 29.dp, label = "corner")
+    val ring by animateColorAsState(if (done) Mint else Color.White.copy(alpha = if (enabled) 1f else 0.4f), label = "ring")
     Box(
-        Modifier.size(76.dp).clip(CircleShape).border(4.dp, Color.White.copy(alpha = if (enabled) 1f else 0.4f), CircleShape)
-            .clickable(enabled = enabled, onClick = onClick),
+        Modifier.size(76.dp).clip(CircleShape).border(4.dp, ring, CircleShape).clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.size(inner).clip(RoundedCornerShape(corner)).background(RecordRed.copy(alpha = if (enabled) 1f else 0.4f)))
     }
 }
 
-/** Which directions have been photographed: outer ring at eye level, inner ring looking down; the dot is where the phone faces. */
+/** Stopping a scan that is not good yet: says what is wrong and how to put it right before letting go. */
 @Composable
-private fun CoverageRing(ui: CaptureUi) {
-    val empty = Color.White.copy(alpha = 0.18f)
-    Box(Modifier.size(92.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.45f)), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(80.dp)) {
-            val step = 360f / SECTORS
-            fun ring(filled: List<Boolean>, inset: Float, width: Float) {
-                val box = Size(size.width - 2 * inset, size.height - 2 * inset)
-                filled.forEachIndexed { i, on ->
-                    drawArc(
-                        if (on) Mint else empty, startAngle = -90f + i * step + 1.5f, sweepAngle = step - 3f, useCenter = false,
-                        topLeft = Offset(inset, inset), size = box, style = Stroke(width),
-                    )
-                }
+private fun StopDialog(stats: ScanStats, onKeep: () -> Unit, onFinish: () -> Unit, onDiscard: () -> Unit) {
+    val verdict = assess(stats)
+    AlertDialog(
+        onDismissRequest = onKeep,
+        // the screen is sideways here: a wide dialog keeps the reasons readable without scrolling
+        modifier = Modifier.width(560.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        title = {
+            Text(
+                when (verdict.grade) {
+                    Grade.REDO -> "This scan will not work yet"
+                    Grade.USABLE -> "This scan could be better"
+                    Grade.GOOD -> "Finish this scan?"
+                },
+            )
+        },
+        text = {
+            Column(Modifier.heightIn(max = 190.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (verdict.issues.isEmpty()) Text("Save the ${stats.frames} photos taken so far, or throw them away.")
+                verdict.issues.forEach { IssueText(it.title, it.fix) }
             }
-            ring(ui.level, 4.dp.toPx(), 7.dp.toPx())
-            ring(ui.low, 15.dp.toPx(), 5.dp.toPx())
-            rotate(ui.heading * step + step / 2) {
-                drawCircle(Color.White, 3.dp.toPx(), Offset(center.x, 4.dp.toPx()))
+        },
+        confirmButton = { Button(onKeep) { Text("Keep scanning") } },
+        dismissButton = {
+            Row {
+                TextButton(onDiscard) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+                if (stats.frames > 0) TextButton(onFinish) { Text(if (verdict.grade == Grade.GOOD) "Finish" else "Finish anyway") }
             }
-        }
-        Text("${ui.level.count { it } * 100 / SECTORS}%", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        },
+    )
+}
+
+@Composable
+fun IssueText(title: String, fix: String) {
+    Column {
+        Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+        Text(fix, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -337,8 +466,11 @@ private fun ShutterFlash(shots: Int) {
 }
 
 @Composable
-private fun RoundIcon(modifier: Modifier, onClick: () -> Unit, icon: @Composable () -> Unit) {
-    IconButton(onClick, modifier.clip(CircleShape).background(Color.Black.copy(alpha = 0.45f))) { icon() }
+private fun RoundButton(modifier: Modifier, onClick: () -> Unit, content: @Composable () -> Unit) {
+    Box(
+        modifier.size(48.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.45f)).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { content() }
 }
 
 @Composable
@@ -354,8 +486,8 @@ private fun Saving() {
 
 @Composable
 private fun Message(text: String, action: Pair<String, () -> Unit>?, onClose: () -> Unit) {
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding(), contentAlignment = Alignment.Center) {
-        Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(Modifier.safeDrawingPadding().padding(32.dp), Arrangement.Center, Alignment.CenterHorizontally) {
             Text(text, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
             Spacer(Modifier.height(24.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

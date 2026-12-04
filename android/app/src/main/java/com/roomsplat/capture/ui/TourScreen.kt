@@ -24,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.io.File
 
-/** The notebook's single-file .html viewer, full screen. */
+/** The tour, a single .html file that carries its own 3D viewer, full screen. */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun TourScreen(file: File?, onBack: () -> Unit) {

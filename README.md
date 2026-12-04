@@ -1,26 +1,75 @@
 # Room to 3D tour
 
-- `room_to_splat.ipynb`: the pipeline. It takes a room video or a scan from the app and makes a walkable Gaussian-splat tour (`.html`, `.sog`) and a room mesh (`.glb`). Run it on Google Colab with a T4 GPU; the first cell explains how.
-- `android/`: Room Scan, the Android capture app.
+Scan a room with the phone, get a walkable 3D tour.
 
-## Room Scan (Android)
+- `android/`: Room Scan, the Android app. It guides the scan, uploads it, shows progress and opens the tour.
+- `roomsplat/`: the pipeline. Photos or a video in; a Gaussian-splat tour (`tour.html`, `room.sog`), a room mesh (`room.glb`) and a floor-plan picture out.
+- `modal_app.py`: runs the pipeline on a [Modal](https://modal.com) GPU and serves the HTTP API the app talks to.
+- `room_to_splat.ipynb`: the earlier Google Colab version of the pipeline. It is no longer updated.
 
-The app uses ARCore to track the phone while you walk round the room. It saves sharp photos at steady spacing, each with its camera position in metres. While you scan it shows:
+## Pipeline
 
-- the tracked points;
-- where photos were taken;
-- a coverage ring for eye level and for looking down;
-- warnings when you move too fast, the room is too dark, or you only turn on the spot.
+| Stage | File | What happens |
+|---|---|---|
+| 1. Frames | `roomsplat/frames.py` | Reads a scan zip, a photo folder or a video and keeps sharp, evenly spaced frames. |
+| 2. Poses | `roomsplat/poses.py` | VGGT estimates each frame's camera position and a depth map. |
+| 3. Scene | `roomsplat/refine_poses.py`, `roomsplat/scene.py` | COLMAP bundle adjustment sharpens the positions. The scene is then turned upright and scaled to metres. |
+| 4. Training | `roomsplat/train.py` | gsplat trains the splat, then scores it on frames held out from training. |
+| 5. Export | `roomsplat/export.py` | splat-transform compresses the splat into `room.sog` and the single-file viewer `tour.html`. |
+| 6. Mesh | `roomsplat/mesh.py` | The splat's depth is fused into `room.glb` and `floorplan.jpg`. |
 
-Each scan can be exported as a zip for the notebook. The `.html` tour the notebook makes can then be added back to the scan and opened in the app.
+A scan from the app also carries the phone's lens calibration and sense of gravity, which stages 3 and 4 use. The phone's position tracking is used for the room's size only when it is steady enough.
 
-The phone must support ARCore and have Google Play Services for AR installed. The app needs Android 8.0 or later.
+Settings are in `roomsplat/job.py`. `metrics.json` in the results records the settings used, timings, quality numbers and any warnings about the scan.
+
+## Running it on Modal
+
+One-time setup, after `pip install modal` and `modal setup`:
+
+```sh
+modal secret create room-splat API_KEY=<a long random text> HF_TOKEN=<Hugging Face token>
+```
+
+- `API_KEY` is the key the app must send.
+- `HF_TOKEN` is optional. It gives access to the commercially usable weights, [VGGT-1B-Commercial](https://huggingface.co/facebook/VGGT-1B-Commercial), once Meta has approved your request there. Without it the research-only VGGT-1B weights are used; `metrics.json` records which weights a result came from.
+
+Process one scan or video from the command line; results land in `outputs/<name>/`:
+
+```sh
+modal run modal_app.py --input Room_1.zip
+modal run modal_app.py --input room.mp4 --name hall --settings '{"train_steps": 7000}'
+```
+
+Put the API online for the app:
+
+```sh
+modal deploy modal_app.py
+```
+
+The first run builds the machine image, which compiles gsplat and takes about ten minutes. Jobs run on an L4 GPU by default. To use another, set `ROOM_SPLAT_GPU` when you run or deploy, for example `ROOM_SPLAT_GPU=L40S modal deploy modal_app.py`.
+
+## API
+
+Every request carries `Authorization: Bearer <API_KEY>`.
+
+| Request | Purpose |
+|---|---|
+| `POST /scans` with `{"name", "frames", "bytes"}` | Create a scan. Returns its `id` and the `chunk_bytes` to upload in. |
+| `PUT /scans/{id}/chunks/{index}` | Upload one piece of the scan zip. Sending a piece again replaces it. |
+| `POST /scans/{id}/start` with `{"chunks"}` | Start the job once every piece is up. |
+| `GET /scans/{id}` | Status, stage, progress, a plain-language message, warnings, and when done the file names and a few numbers. |
+| `GET /scans/{id}/files/{name}` | Download a result. |
+| `DELETE /scans/{id}` | Cancel the job and delete the scan. |
+
+## Android app
+
+The phone must support ARCore, have Google Play Services for AR, and run Android 8.0 or later.
 
 Build and install, with a phone connected by USB and USB debugging switched on:
 
 ```sh
 cd android
-./gradlew installDebug          # or: ./gradlew assembleDebug, then copy app/build/outputs/apk/debug/app-debug.apk to the phone
+./gradlew installDebug -PROOM_SPLAT_API_KEY=<the API_KEY above>
 ```
 
-The project can also be opened in Android Studio.
+Without `-PROOM_SPLAT_API_KEY` the key is entered in the app's Settings. The server address defaults to the deployed API and can be changed there too. The project can also be opened in Android Studio.
