@@ -69,7 +69,23 @@ data class CaptureUi(
     val z: Float = 0f,
     val heading: Float = (-PI / 2).toFloat(),
     val prompt: Prompt? = null,
+    val coverage: Float = 0f,         // share of the room's directions seen from two places
+    val mapped: Boolean = true,       // positions are tracked, so the map can show where photos were taken
+    val tooDark: Boolean = false,     // too dim for this (wide) lens: the scan should switch to a brighter one
 )
+
+/** How photos are taken: the camera's engine, and whether it tracks the phone's position or only its tilt and turn. */
+class CaptureSource(val name: String, val positions: Boolean, val lens: LensOption?)
+
+/** A camera engine the capture screen drives: ARCore, or Camera2 with the motion sensors. */
+interface Capturer : GLSurfaceView.Renderer {
+    val ui: StateFlow<CaptureUi>
+    fun resume()
+    fun pause()
+    fun close()
+    fun start(dir: File)
+    fun stop(): Recording?
+}
 
 /** One saved photo: its file, the camera pose (column-major 4x4, camera to world, OpenGL axes, metres) and how it was taken. */
 private class Keyframe(
@@ -97,11 +113,11 @@ private class Shot {
     private var uvRow = 0
     private var uvStep = 0
 
-    fun fill(image: Image, camera: Camera, at: CamPose, sharpness: Float, smear: Float) {
+    fun fill(image: Image, pose: FloatArray, at: CamPose, sharpness: Float, smear: Float) {
         this.at = at
         this.sharpness = sharpness
         this.smear = smear
-        camera.pose.toMatrix(pose, 0)
+        pose.copyInto(this.pose)
         size[0] = image.width
         size[1] = image.height
         val planes = image.planes
@@ -138,7 +154,7 @@ private class Shot {
 }
 
 /** A scan in progress. Fields are touched only while holding ArCapture's lock, until stop() hands it over. */
-class Recording internal constructor(val dir: File) {
+class Recording internal constructor(val dir: File, private val source: CaptureSource) {
     private val writer = Executors.newSingleThreadExecutor()
     private var nv21 = ByteArray(0)                               // the writer thread's scratch space
     // one frame being chosen and two waiting to be written: if the writer falls further behind, frames are skipped
@@ -166,6 +182,7 @@ class Recording internal constructor(val dir: File) {
     private var lostSinceNs = 0L
     private var longestLossNs = 0L
     internal val dots = DotList(512)                              // where photos were taken, drawn into the camera view
+    internal val coverage = CoverageMap()                         // which directions the photos have covered
     internal var tooFast = false
         private set
     internal val spinning get() = turns.spinning
@@ -176,10 +193,14 @@ class Recording internal constructor(val dir: File) {
     internal fun jumpy(nowNs: Long) = jumpBeforeNs != 0L && nowNs - jumpBeforeNs < 10_000_000_000L
 
     /**
-     * A tracked camera frame; [followed] is false if ARCore's position jumped to get here.
-     * Returns the image's brightness (0..255) if the image was looked at.
+     * A tracked camera frame: [pose] is its camera-to-world matrix (column-major), [followed] is false if the
+     * position jumped to get here. [image] gives the frame's picture, which is closed after use; [intrinsics] its
+     * fx, fy, cx, cy in pixels. Returns the image's brightness (0..255) if the image was looked at.
      */
-    internal fun tracked(frame: Frame, camera: Camera, at: CamPose, followed: Boolean, smear: Float): Float? {
+    internal fun tracked(
+        at: CamPose, pose: FloatArray, followed: Boolean, smear: Float,
+        image: () -> Image?, intrinsics: () -> FloatArray,
+    ): Float? {
         clock(at.timeNs)
         if (lostSinceNs != 0L) endLoss()
         if (!followed) {
@@ -194,19 +215,14 @@ class Recording internal constructor(val dir: File) {
         tooFast = look == KeyframeSelector.Look.TOO_FAST
         var brightness: Float? = null
         if (look == KeyframeSelector.Look.YES) {
-            try {
-                frame.acquireCameraImage().use { image ->
-                    val (sharpness, grey) = measure(image)
-                    brightness = grey
-                    if (selector.offer(sharpness)) {
-                        shot!!.fill(image, camera, at, sharpness, smear)
-                        held = shot
-                        if (intrinsics == null) {
-                            intrinsics = camera.imageIntrinsics.let { k -> floatArrayOf(k.focalLength[0], k.focalLength[1], k.principalPoint[0], k.principalPoint[1]) }
-                        }
-                    }
+            image()?.use { img ->
+                val (sharpness, grey) = measure(img)
+                brightness = grey
+                if (selector.offer(sharpness)) {
+                    shot!!.fill(img, pose, at, sharpness, smear)
+                    held = shot
+                    if (this.intrinsics == null) this.intrinsics = intrinsics()
                 }
-            } catch (_: NotYetAvailableException) {
             }
         }
         if (held == null) shot?.let(spare::add)
@@ -287,13 +303,15 @@ class Recording internal constructor(val dir: File) {
         }
         spots = spots + Spot(at.x, at.z, round)
         dots.add(at.x, at.y, at.z)
+        intrinsics?.let { k -> coverage.add(shot.pose, shot.size[0] / 2f / k[0], shot.size[1] / 2f / k[1], at) }
         count()
     }
 
     internal fun describe(base: CaptureUi) = base.copy(
         recording = true,
         seconds = ((nowNs - startNs) / 1_000_000_000L).toInt(),
-        stats = stats, level = levelShown, low = lowShown, spots = spots,
+        stats = stats, level = levelShown, low = lowShown, spots = if (source.positions) spots else emptyList(),
+        coverage = coverage.share, mapped = source.positions,
     )
 
     /** Throws the scan away. Blocks until the writer has stopped; call off the main thread. */
@@ -320,7 +338,9 @@ class Recording internal constructor(val dir: File) {
             .put("camera_model", "OPENCV")
             .put("fl_x", k[0]).put("fl_y", k[1]).put("cx", k[2]).put("cy", k[3])
             .put("w", size[0]).put("h", size[1])
-            .put("source", "ARCore")
+            .put("source", source.name)
+            // false: only the rotations are measured (motion sensors); the positions in the matrices are all zero
+            .put("positions", source.positions)
             .put("units", "metres")
             .put("capture", JSONObject()
                 .put("seconds", seconds)
@@ -329,7 +349,14 @@ class Recording internal constructor(val dir: File) {
                 .put("low_coverage", s.low / SECTORS.toFloat())
                 .put("walked_frames", kept.count { it.walked })
                 .put("jumps", s.jumps)
-                .put("longest_loss_s", s.longestLossS))
+                .put("longest_loss_s", s.longestLossS)
+                .put("directions_covered", coverage.share))
+            .apply {
+                source.lens?.let { l ->
+                    put("lens", JSONObject().put("label", l.label).put("zoom", l.zoom).put("camera_id", l.cameraId)
+                        .put("hfov_deg", l.hfovDeg).put("distortion_corrected", l.distortionCorrected))
+                }
+            }
             .put("frames", JSONArray(kept.map { kf ->
                 val m = kf.pose
                 JSONObject()
@@ -360,9 +387,9 @@ class Recording internal constructor(val dir: File) {
     }
 }
 
-class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
+class ArCapture(private val activity: Activity, private val lens: LensOption?) : Capturer {
     private val _ui = MutableStateFlow(CaptureUi())
-    val ui: StateFlow<CaptureUi> = _ui
+    override val ui: StateFlow<CaptureUi> = _ui
 
     private var session: Session? = null
     private var installRequested = false
@@ -374,6 +401,8 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
 
     private val background = BackgroundRenderer()
     private val dots = DotRenderer()
+    private val veil = CoverageRenderer()
+    private val shown = FloatArray(16)
     private val proj = FloatArray(16)
     private val view = FloatArray(16)
     private val mvp = FloatArray(16)
@@ -382,6 +411,7 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
     private val stream = PoseStream()
     private val prompts = Steady<Prompt>(PROMPT_HOLD_NS)
     private val nearest = FloatArray(48)
+    private val pose = FloatArray(16)
     private var scenePoints = 0
     private var sceneDistance = DEFAULT_SCENE_M
     private var exposureS = DEFAULT_EXPOSURE_S
@@ -395,7 +425,7 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
     private var recording: Recording? = null
 
     /** Starts or resumes ARCore. Call from onResume, with the camera permission granted. */
-    fun resume() {
+    override fun resume() {
         try {
             val s = session ?: run {
                 if (ArCoreApk.getInstance().requestInstall(activity, !installRequested) ==
@@ -417,23 +447,23 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
         }
     }
 
-    fun pause() {
+    override fun pause() {
         resumed = false
         session?.pause()
         _ui.update { it.copy(running = false) }
     }
 
-    fun close() {
+    override fun close() {
         session?.close()
         session = null
     }
 
-    fun start(dir: File) = synchronized(lock) {
-        recording = Recording(dir)
+    override fun start(dir: File) = synchronized(lock) {
+        recording = Recording(dir, CaptureSource("ARCore", positions = true, lens = lens))
     }
 
     /** Ends the scan and hands it over for saving (Recording.save, off the main thread). */
-    fun stop(): Recording? = synchronized(lock) {
+    override fun stop(): Recording? = synchronized(lock) {
         val r = recording
         recording = null
         r?.finish()
@@ -463,6 +493,7 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         background.create()
         dots.create()
+        veil.create()
         textureBound = false
     }
 
@@ -503,7 +534,14 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
                 dots.draw(pc.points, count, mvp, MINT, 36f)
                 lookAtScene(pc.points, count, camera.pose)
             }
-            synchronized(lock) { recording?.dots?.let { dots.draw(it.buffer, it.count, mvp, VIOLET, 70f) } }
+            synchronized(lock) {
+                recording?.let { r ->
+                    camera.displayOrientedPose.toMatrix(shown, 0)
+                    // the projection's scale and offset give the screen's edges as tan-angles from the view's centre
+                    veil.draw(r.coverage, shown, 1f / proj[0], 1f / proj[5], proj[8] / proj[0], proj[9] / proj[5])
+                    dots.draw(r.dots.buffer, r.dots.count, mvp, VIOLET, 70f)
+                }
+            }
         }
         if (frame.timestamp != frameNs) {    // the screen refreshes faster than the camera: only new images count
             frameNs = frame.timestamp
@@ -542,7 +580,12 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
             val r = recording
             val measured = when {
                 r == null -> null
-                tracking -> r.tracked(frame, camera, at, followed, smear)
+                tracking -> {
+                    camera.pose.toMatrix(pose, 0)
+                    r.tracked(at, pose, followed, smear, { cameraImage(frame) }, {
+                        camera.imageIntrinsics.let { k -> floatArrayOf(k.focalLength[0], k.focalLength[1], k.principalPoint[0], k.principalPoint[1]) }
+                    })
+                }
                 else -> null.also { r.lost(now) }
             }
             if (measured != null) brightness = measured else if (sometimes) measureBrightness(frame)
@@ -592,10 +635,13 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
     }
 
     private fun measureBrightness(frame: Frame) {
-        try {
-            frame.acquireCameraImage().use { brightness = measure(it).second }
-        } catch (_: NotYetAvailableException) {
-        }
+        cameraImage(frame)?.use { brightness = measure(it).second }
+    }
+
+    private fun cameraImage(frame: Frame): Image? = try {
+        frame.acquireCameraImage()
+    } catch (_: NotYetAvailableException) {
+        null
     }
 
     private fun unavailableMessage(e: UnavailableException) = when (e) {
@@ -614,7 +660,7 @@ class ArCapture(private val activity: Activity) : GLSurfaceView.Renderer {
 }
 
 /** Sharpness (variance of the Laplacian) and mean brightness of the grey image, from a sparse grid of pixels. */
-private fun measure(image: Image): Pair<Float, Float> {
+internal fun measure(image: Image): Pair<Float, Float> {
     val plane = image.planes[0]
     val buf = plane.buffer
     val rs = plane.rowStride

@@ -62,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -88,6 +89,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roomsplat.capture.ArCapture
 import com.roomsplat.capture.CaptureUi
+import com.roomsplat.capture.Capturer
+import com.roomsplat.capture.LensOption
+import com.roomsplat.capture.LensRating
+import com.roomsplat.capture.WideCapture
+import com.roomsplat.capture.findLenses
+import com.roomsplat.capture.pickLens
+import com.roomsplat.capture.rateLenses
 import com.roomsplat.capture.Grade
 import com.roomsplat.capture.MAX_FRAMES
 import com.roomsplat.capture.ROUND_1_SECTORS
@@ -121,7 +129,24 @@ fun CaptureScreen(store: ScanStore, onClose: () -> Unit, onSaved: (String) -> Un
         onPauseOrDispose { }
     }
     if (allowed) {
-        Scanner(store, onClose, onSaved)
+        // the widest lens that is good enough, unless the user picked one or it proved too dim in this room
+        val ratings = remember { rateLenses(findLenses(activity)) }
+        var picked by remember { mutableStateOf<LensOption?>(null) }
+        var dim by remember { mutableStateOf(emptySet<LensOption>()) }
+        var note by remember { mutableStateOf<String?>(null) }
+        val lens = picked ?: pickLens(ratings, dim)?.option
+        key(lens) {
+            Scanner(
+                store, lens, ratings, note, onClose, onSaved,
+                onPick = { picked = it; note = null },
+                onTooDark = {
+                    if (picked == null && lens != null) {
+                        dim = dim + lens
+                        note = "Too dim for the ${lens.label} lens here, so the 1x lens is used. More light allows the wider view."
+                    }
+                },
+            )
+        }
     } else {
         BackHandler(onBack = onClose)
         Message(
@@ -139,9 +164,12 @@ fun CaptureScreen(store: ScanStore, onClose: () -> Unit, onSaved: (String) -> Un
 }
 
 @Composable
-private fun Scanner(store: ScanStore, onClose: () -> Unit, onSaved: (String) -> Unit) {
+private fun Scanner(
+    store: ScanStore, lens: LensOption?, ratings: List<LensRating>, note: String?,
+    onClose: () -> Unit, onSaved: (String) -> Unit, onPick: (LensOption) -> Unit, onTooDark: () -> Unit,
+) {
     val activity = LocalActivity.current!!
-    val capture = remember { ArCapture(activity) }
+    val capture: Capturer = remember { if (lens == null || lens.ar) ArCapture(activity, lens) else WideCapture(activity, lens) }
     val glView = remember {
         GLSurfaceView(activity).apply {
             preserveEGLContextOnPause = true
@@ -155,7 +183,9 @@ private fun Scanner(store: ScanStore, onClose: () -> Unit, onSaved: (String) -> 
     var saving by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf(false) }
     var guide by remember { mutableStateOf(false) }
+    var choosing by remember { mutableStateOf(false) }
     val saved by rememberUpdatedState(onSaved)
+    LaunchedEffect(ui.tooDark, ui.recording) { if (ui.tooDark && !ui.recording) onTooDark() }
 
     fun save(r: Recording) {
         saving = true
@@ -236,12 +266,21 @@ private fun Scanner(store: ScanStore, onClose: () -> Unit, onSaved: (String) -> 
                         Text("%d:%02d".format(ui.seconds / 60, ui.seconds % 60), color = Color.White, fontSize = 13.sp)
                     }
                     Chip { Text("${ui.stats.frames} photos", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
+                    Chip { Text("${(ui.coverage * 100).toInt()}% covered", color = Color.White, fontSize = 13.sp) }
+                    lens?.let { Chip { Text(it.label, color = Color.White, fontSize = 13.sp) } }
                 }
             } else {
-                RoundButton(Modifier.align(Alignment.TopEnd), { guide = true }) {
-                    Text("?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Row(Modifier.align(Alignment.TopEnd), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (ratings.size > 1 && lens != null) {
+                        Box(Modifier.clip(RoundedCornerShape(50)).clickable { choosing = true }) {
+                            Chip { Text("Lens ${lens.label} ▾", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+                        }
+                    }
+                    RoundButton(Modifier, { guide = true }) {
+                        Text("?", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
-                GetReady(ui, Modifier.align(Alignment.Center))
+                GetReady(ui, note, Modifier.align(Alignment.Center))
             }
             val done = ui.recording && ui.stats.stage == Stage.DONE
             Column(Modifier.align(Alignment.CenterEnd).width(84.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -255,8 +294,15 @@ private fun Scanner(store: ScanStore, onClose: () -> Unit, onSaved: (String) -> 
         }
 
         if (guide) GuideScreen("Back to the camera", onDone = { guide = false }, onClose = { guide = false })
-        ui.error?.let { Message(it, action = null, onClose = onClose) }
+        ui.error?.let { error ->
+            val fallback = ratings.firstOrNull { it.option.ar }?.option?.takeIf { it != lens }
+            Message(error, action = fallback?.let { "Use the 1x lens" to { onPick(it) } }, onClose = onClose)
+        }
         if (saving) Saving()
+    }
+
+    if (choosing) {
+        LensDialog(ratings, lens, onPick = { choosing = false; if (it != lens) onPick(it) }, onDismiss = { choosing = false })
     }
 
     if (asking) {
@@ -309,7 +355,7 @@ private fun Haptics(ui: CaptureUi) {
 
 /** Before recording: what has to be right first, and how to begin. */
 @Composable
-private fun GetReady(ui: CaptureUi, modifier: Modifier) {
+private fun GetReady(ui: CaptureUi, note: String?, modifier: Modifier) {
     Column(
         modifier.widthIn(max = 400.dp).clip(RoundedCornerShape(24.dp)).background(Color.Black.copy(alpha = 0.62f)).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -318,11 +364,49 @@ private fun GetReady(ui: CaptureUi, modifier: Modifier) {
         Ready(ui.tracking, "The camera has found the room", "Move the phone slowly from side to side", busy = true)
         Ready(ui.bright, "Enough light", "Too dark: turn on the lights")
         Ready(ui.sideways, "Phone held sideways", "Turn the phone sideways")
+        note?.let { Text(it, color = Amber, fontSize = 14.sp) }
         Text(
-            "Stand near a wall, facing into the room. Tap Start, then step sideways along the walls.",
+            "Stand near a wall, facing into the room. Tap Start, then step sideways along the walls. " +
+                "The blue veil clears as the photos cover the room.",
             color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp,
         )
     }
+}
+
+/** Every back lens, what it gains and loses against the 1x lens, and why any is not offered. */
+@Composable
+private fun LensDialog(ratings: List<LensRating>, current: LensOption?, onPick: (LensOption) -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.width(560.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        title = { Text("Lens") },
+        text = {
+            Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "Wider lenses see more of the room in each photo, so the photos fit together better on plain walls. " +
+                        "They put fewer pixels on each part of the room, and need more light.",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ratings.sortedBy { it.option.zoom }.forEach { r ->
+                    val o = r.option
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(enabled = r.usable) { onPick(o) }.padding(6.dp)) {
+                        Text(
+                            (if (o == current) "● " else "") + r.summary,
+                            style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (r.usable) 1f else 0.5f),
+                        )
+                        Text(
+                            r.problem?.let { "Not offered: $it" }
+                                ?: if (o.ar) "Tracks where the phone is, which also measures the room's size" else "${o.width}x${o.height} photos; tilt and turn from the motion sensors",
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onDismiss) { Text("Close") } },
+    )
 }
 
 @Composable

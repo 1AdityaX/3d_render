@@ -92,8 +92,9 @@ private val pages = listOf(
     ) { ThingsInView() },
     GuidePage(
         "Fill both rings",
-        "The map in the corner shows where you have walked and which directions are photographed. The outer ring is round 1, " +
-            "the inner ring round 2. When both are full the app tells you to finish. A good scan takes one to two minutes.",
+        "A blue veil covers what still needs photos and clears once two places have seen it. The map in the corner shows " +
+            "which directions are photographed: the outer ring is round 1, the inner ring round 2. When both are full the app " +
+            "tells you to finish. A good scan takes one to two minutes.",
     ) { MapDemo(it) },
 )
 

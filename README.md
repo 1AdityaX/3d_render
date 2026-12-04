@@ -18,7 +18,7 @@ Scan a room with the phone, get a walkable 3D tour.
 | 5. Export | `roomsplat/export.py` | splat-transform compresses the splat into `room.sog` and the single-file viewer `tour.html`. |
 | 6. Mesh | `roomsplat/mesh.py` | The splat's depth is fused into `room.glb` and `floorplan.jpg`. |
 
-A scan from the app also carries the phone's lens calibration and sense of gravity, which stages 3 and 4 use. The phone's position tracking is used for the room's size only when it is steady enough.
+A scan from the app also carries the phone's lens calibration and sense of gravity, which stages 3 and 4 use. The phone's position tracking is used for the room's size only when it is steady enough. Scans through the ultra-wide lens have no position tracking (`"positions": false` in `transforms.json`), so their size comes from the pose model or the assumed camera height.
 
 Settings are in `roomsplat/job.py`. `metrics.json` in the results records the settings used, timings, quality numbers and any warnings about the scan.
 
@@ -64,6 +64,8 @@ Every request carries `Authorization: Bearer <API_KEY>`.
 ## Android app
 
 The phone must support ARCore, have Google Play Services for AR, and run Android 8.0 or later.
+
+The app scans with the widest back lens that is good enough. ARCore only drives the main (1x) lens, so a wider lens is used through Camera2, with the motion sensors giving each photo's tilt and turn. A lens is passed over if its photos are under 1440 px wide, it is wider than 125° (fisheye), the phone cannot correct its distortion, or it keeps less than half the 1x lens's detail per degree at training size. Before recording, a wide lens that needs more than 1/30 s at ISO 1600 is judged too dim and the app moves to the next lens, usually 1x with ARCore. The Lens button on the capture screen lists every lens with what it gains and loses.
 
 Build and install, with a phone connected by USB and USB debugging switched on:
 

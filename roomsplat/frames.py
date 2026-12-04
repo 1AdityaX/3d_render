@@ -48,10 +48,12 @@ def unpack_scan(zip_path, out):
 
 
 def read_capture(photo_dir):
-    """The app's transforms.json, found next to the photo folder: ARCore's camera calibration, and for every photo
-    the phone's pose (camera to world, OpenGL camera axes, metres, world +Y up).
-    Returns {"K": [3,3] for photos of "size" (w, h), "c2w": {file name: [4,4]}}, or None if there is no usable file.
-    ARCore's positions can jump by metres when its tracking slips, so nothing downstream trusts a single pose."""
+    """The app's transforms.json, found next to the photo folder: the camera calibration, and for every photo the
+    phone's pose (camera to world, OpenGL camera axes, metres, world +Y up).
+    Returns {"K": [3,3] for photos of "size" (w, h), "c2w": {file name: [4,4]}, "positions": bool}, or None if there
+    is no usable file. "positions" is False for scans through a lens ARCore cannot use (the ultra-wide): the motion
+    sensors then give only each photo's rotation, and the positions are zero. ARCore's positions can jump by metres
+    when its tracking slips, so nothing downstream trusts a single pose."""
     for path in (photo_dir / "transforms.json", photo_dir.parent / "transforms.json"):
         if path.exists():
             try:
@@ -59,7 +61,8 @@ def read_capture(photo_dir):
                 K = np.array([[t["fl_x"], 0, t["cx"]], [0, t["fl_y"], t["cy"]], [0, 0, 1]], dtype=np.float64)
                 c2w = {Path(f["file_path"]).name: np.array(f["transform_matrix"], dtype=np.float64) for f in t["frames"]}
                 if all(m.shape == (4, 4) and np.isfinite(m).all() for m in c2w.values()) and np.isfinite(K).all():
-                    return {"K": K, "size": (int(t["w"]), int(t["h"])), "c2w": c2w}
+                    return {"K": K, "size": (int(t["w"]), int(t["h"])), "c2w": c2w,
+                            "positions": bool(t.get("positions", True))}
             except (ValueError, KeyError, TypeError):
                 pass
     return None
@@ -243,7 +246,8 @@ def prepare_frames(job, source):
         chosen = [names[i] for i in picked]
         if all(n in capture["c2w"] for n in chosen):
             scale = np.diag([width / capture["size"][0], height / capture["size"][1], 1.0])
-            capture = {"K": scale @ capture["K"], "c2w": np.stack([capture["c2w"][n] for n in chosen])}
+            capture = {"K": scale @ capture["K"], "c2w": np.stack([capture["c2w"][n] for n in chosen]),
+                       "positions": capture["positions"]}
         else:
             job.warn("The scan's camera data does not match its photos, so it is not used.")
             capture = None

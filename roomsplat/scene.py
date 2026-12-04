@@ -374,11 +374,13 @@ def build_scene(job, frames, v):
     if phone is not None:
         down, spread = gravity_from_phone(w2c, phone)
         report["gravity_spread_deg"] = round(spread, 2)
-        metres, spread = metres_from_phone(w2c, phone)
+        # a scan through the ultra-wide lens has only the phone's rotations, so no distances to measure size from
+        tracked = frames.capture["positions"]
+        metres, spread = metres_from_phone(w2c, phone) if tracked else (None, float("inf"))
         report["scale_spread"] = round(spread, 3) if np.isfinite(spread) else None
         if metres is not None:
             scale = (metres, "the phone's motion tracking")
-        elif not v.metric:
+        elif not v.metric and tracked:
             job.warn("The phone's motion tracking was too unsteady to measure the room's size from, so the size is "
                      "estimated from an assumed camera height instead.")
     if scale is None and v.metric:
